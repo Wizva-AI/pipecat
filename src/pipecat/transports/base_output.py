@@ -14,6 +14,7 @@ import asyncio
 import itertools
 import time
 from collections import deque
+from dataclasses import dataclass
 from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -66,6 +67,20 @@ BOT_VAD_STOP_SECS = 0.35
 # The default of TransportParams.bot_vad_stop_secs, which replaces this constant
 # here. Kept because upstream modules such as the Tavus transport import it.
 BOT_VAD_STOP_FALLBACK_SECS = 3
+
+
+@dataclass
+class _FadeTailEndFrame(Frame):
+    """Internal marker queued after an interruption's fade tail.
+
+    The audio task consumes it, so it never leaves the transport. It signals
+    that the tail has been written and the bot stopped speaking.
+
+    Parameters:
+        interruption_id: The id of the interruption that queued the tail.
+    """
+
+    interruption_id: int | None = None
 
 
 class BaseOutputTransport(FrameProcessor):
@@ -660,6 +675,12 @@ class BaseOutputTransport(FrameProcessor):
             # and a later interruption doesn't drop it.
             for chunk in tail:
                 self._audio_queue.put_nowait(chunk)
+            if tail:
+                # The bot stops speaking when the tail ends, not after the
+                # fallback timeout.
+                end = _FadeTailEndFrame(interruption_id=frame.interruption_id)
+                end.interruptible = False
+                self._audio_queue.put_nowait(end)
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -1142,6 +1163,13 @@ class BaseOutputTransport(FrameProcessor):
                     # Send some final silence so words don't cut out.
                     await self._send_silence(self._params.audio_out_end_silence_secs)
                     break
+
+                # The fade tail has been written: the bot stopped speaking.
+                if isinstance(frame, _FadeTailEndFrame):
+                    await self._bot_stopped_speaking(
+                        interrupted=True, interruption_id=frame.interruption_id
+                    )
+                    continue
 
                 # Skip frames with no audio data (e.g. filter is buffering).
                 if isinstance(frame, OutputAudioRawFrame) and not frame.audio:

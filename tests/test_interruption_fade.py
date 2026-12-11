@@ -7,6 +7,7 @@
 """Tests for fading out queued bot audio on interruption."""
 
 import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock
 
@@ -192,5 +193,94 @@ class TestInterruptionFade(unittest.IsolatedAsyncioTestCase):
                 StartFrame(audio_out_sample_rate=transport.sample_rate)
             )
             self.assertEqual(transport._media_senders["x"].interruption_fade_ms, 120)
+        finally:
+            await transport.cancel(CancelFrame())
+
+
+class TestFadeBotStopped(unittest.IsolatedAsyncioTestCase):
+    """BotStoppedSpeakingFrame follows the fade tail, with the default fallback timeout."""
+
+    def _audio(self, transport, samples: int):
+        return TTSAudioRawFrame(
+            audio=np.full(samples, 1000, dtype=np.int16).tobytes(),
+            sample_rate=transport.sample_rate,
+            num_channels=1,
+        )
+
+    async def _interrupt(self, transport, interruptions: list, wait: float):
+        """Play, queue 1 s behind a held write, interrupt, release.
+
+        Returns (release time, [(time, frame)] of the downstream BotStoppedSpeakingFrames).
+        """
+        stopped = []
+
+        async def record(frame, direction=FrameDirection.DOWNSTREAM):
+            if isinstance(frame, BotStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
+                stopped.append((time.monotonic(), frame))
+
+        transport.push_frame = AsyncMock(side_effect=record)
+        release = asyncio.Event()
+        writes = 0
+
+        async def held(frame):
+            nonlocal writes
+            writes += 1
+            if writes > 1:
+                await release.wait()
+            return True
+
+        transport.write_audio_frame = AsyncMock(side_effect=held)
+        for _ in range(2):
+            await transport.process_frame(
+                self._audio(transport, transport.audio_chunk_size // 2), FrameDirection.DOWNSTREAM
+            )
+        await asyncio.sleep(0.1)
+        await transport.process_frame(
+            self._audio(transport, transport.sample_rate), FrameDirection.DOWNSTREAM
+        )
+        for interruption in interruptions:
+            await transport.process_frame(interruption, FrameDirection.DOWNSTREAM)
+        released = time.monotonic()
+        release.set()
+        await asyncio.sleep(wait)
+        return released, stopped
+
+    async def test_bot_stopped_right_after_tail(self):
+        transport = await _make_transport()
+        try:
+            transport.set_interruption_fade_ms(250)
+            interruption = InterruptionFrame()
+            released, stopped = await self._interrupt(transport, [interruption], 1.0)
+
+            self.assertEqual(len(stopped), 1)
+            at, frame = stopped[0]
+            self.assertLess(at - released, 0.25 + 0.15)
+            self.assertTrue(frame.interrupted)
+            self.assertEqual(frame.interruption_id, interruption.interruption_id)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_bot_stopped_once_with_second_interruption(self):
+        transport = await _make_transport()
+        try:
+            transport.set_interruption_fade_ms(250)
+            first = InterruptionFrame()
+            _, stopped = await self._interrupt(transport, [first, InterruptionFrame()], 1.0)
+
+            self.assertEqual(len(stopped), 1)
+            self.assertEqual(stopped[0][1].interruption_id, first.interruption_id)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_off_bot_stopped_immediately(self):
+        transport = await _make_transport()
+        try:
+            transport.set_interruption_fade_ms(0)
+            interruption = InterruptionFrame()
+            released, stopped = await self._interrupt(transport, [interruption], 0.3)
+
+            self.assertEqual(len(stopped), 1)
+            self.assertLess(stopped[0][0] - released, 0.1)
+            self.assertEqual(stopped[0][1].interruption_id, interruption.interruption_id)
         finally:
             await transport.cancel(CancelFrame())
