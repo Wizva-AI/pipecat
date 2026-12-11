@@ -1,0 +1,196 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Tests for fading out queued bot audio on interruption."""
+
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+import numpy as np
+
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    CancelFrame,
+    InterruptionFrame,
+    StartFrame,
+    TTSAudioRawFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.transports.base_output import BaseOutputTransport
+
+from .test_base_output_transport import _make_transport
+
+
+class _MarkMixer(BaseAudioMixer):
+    """Adds nothing, counts the chunks that pass through it."""
+
+    def __init__(self):
+        self.mixed = 0
+
+    async def start(self, sample_rate: int):
+        pass
+
+    async def stop(self):
+        pass
+
+    async def process_frame(self, frame):
+        pass
+
+    async def mix(self, audio: bytes) -> bytes:
+        self.mixed += 1
+        return audio
+
+
+class TestInterruptionFade(unittest.IsolatedAsyncioTestCase):
+    def _audio(self, transport: BaseOutputTransport, samples: int, value: int = 1000):
+        return TTSAudioRawFrame(
+            audio=np.full(samples, value, dtype=np.int16).tobytes(),
+            sample_rate=transport.sample_rate,
+            num_channels=1,
+        )
+
+    def _stopped(self, transport) -> bool:
+        return any(
+            isinstance(call.args[0], BotStoppedSpeakingFrame)
+            for call in transport.push_frame.call_args_list
+        )
+
+    async def _play_and_interrupt(self, transport, queued_samples: int, interruptions: int = 1):
+        """Hold the second write, queue audio behind it, interrupt, release.
+
+        Returns the samples written after the held chunk.
+        """
+        release = asyncio.Event()
+        writes = 0
+
+        async def held(frame):
+            # The first chunk goes out, which starts the bot speaking; the
+            # second holds the write so the rest stays queued.
+            nonlocal writes
+            writes += 1
+            if writes > 1:
+                await release.wait()
+            return True
+
+        transport.write_audio_frame = AsyncMock(side_effect=held)
+        for _ in range(2):
+            await transport.process_frame(
+                self._audio(transport, transport.audio_chunk_size // 2), FrameDirection.DOWNSTREAM
+            )
+        await asyncio.sleep(0.1)
+        await transport.process_frame(
+            self._audio(transport, queued_samples), FrameDirection.DOWNSTREAM
+        )
+        for _ in range(interruptions):
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        release.set()
+        await asyncio.sleep(0.8)
+        # The mixer path also writes mixer-only chunks, which are not bot audio.
+        calls = [
+            c
+            for c in transport.write_audio_frame.call_args_list
+            if isinstance(c.args[0], TTSAudioRawFrame)
+        ][2:]
+        if not calls:
+            return np.array([], dtype=np.int16)
+        return np.concatenate([np.frombuffer(c.args[0].audio, dtype=np.int16) for c in calls])
+
+    async def test_fade_tail_length(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            tail = await self._play_and_interrupt(transport, transport.sample_rate)  # 1 s queued
+
+            self.assertEqual(len(tail), transport.sample_rate // 4)
+            self.assertTrue(self._stopped(transport))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_tail_ramps_to_zero(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            tail = (await self._play_and_interrupt(transport, transport.sample_rate)).astype(int)
+
+            self.assertLessEqual(abs(tail[0] - 1000), 2)
+            self.assertLessEqual(abs(tail[-1]), 2)
+            self.assertTrue(np.all(np.diff(tail) <= 0))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_short_queue(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            tail = (await self._play_and_interrupt(transport, transport.sample_rate // 10)).astype(
+                int
+            )  # 100 ms
+
+            self.assertEqual(len(tail), transport.sample_rate // 10)
+            self.assertLessEqual(abs(tail[-1]), 2)
+            self.assertTrue(np.all(np.diff(tail) <= 0))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_off_is_unchanged(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(0)
+            tail = await self._play_and_interrupt(transport, transport.sample_rate)
+
+            self.assertEqual(len(tail), 0)
+            self.assertTrue(self._stopped(transport))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_tail_survives_second_interruption(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            tail = await self._play_and_interrupt(transport, transport.sample_rate, interruptions=2)
+
+            self.assertEqual(len(tail), transport.sample_rate // 4)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_not_applied_when_bot_silent(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.2)
+
+            transport.write_audio_frame.assert_not_called()
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_with_mixer(self):
+        mixer = _MarkMixer()
+        transport = await _make_transport(mixer=mixer, bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(250)
+            tail = await self._play_and_interrupt(transport, transport.sample_rate)
+
+            self.assertEqual(len(tail), transport.sample_rate // 4)
+            self.assertGreaterEqual(mixer.mixed, 13)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_fade_applies_to_senders_created_later(self):
+        transport = await _make_transport(bot_vad_stop_secs=0.2)
+        try:
+            transport.set_interruption_fade_ms(120)
+            self.assertEqual(transport._media_senders[None].interruption_fade_ms, 120)
+            await transport.register_audio_destination("x")
+            transport._params.audio_out_destinations = ["x"]
+            await transport.set_transport_ready(
+                StartFrame(audio_out_sample_rate=transport.sample_rate)
+            )
+            self.assertEqual(transport._media_senders["x"].interruption_fade_ms, 120)
+        finally:
+            await transport.cancel(CancelFrame())

@@ -18,6 +18,7 @@ from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import numpy as np
 from loguru import logger
 from PIL import Image
 
@@ -105,12 +106,26 @@ class BaseOutputTransport(FrameProcessor):
         # it.
         self._media_senders: dict[Any, BaseOutputTransport.MediaSender] = {}
 
+        # How long queued bot audio keeps playing, fading to silence, when an
+        # interruption arrives. 0 stops it at once.
+        self._interruption_fade_ms = 0
+
         if params.video_out_bitrate is not None:
             warn_deprecated(
                 "`TransportParams.video_out_bitrate` is deprecated since 1.1.0 and will be "
                 "removed in 2.0.0. Use provider-specific settings instead.",
                 stacklevel=2,
             )
+
+    def set_interruption_fade_ms(self, ms: int):
+        """Set how long bot audio fades out when an interruption arrives.
+
+        Args:
+            ms: The fade length in milliseconds. 0 stops the audio at once.
+        """
+        self._interruption_fade_ms = ms
+        for sender in self._media_senders.values():
+            sender.interruption_fade_ms = ms
 
     @property
     def sample_rate(self) -> int:
@@ -221,6 +236,7 @@ class BaseOutputTransport(FrameProcessor):
             sample_rate=self.sample_rate,
             audio_chunk_size=self.audio_chunk_size,
             params=self._params,
+            interruption_fade_ms=self._interruption_fade_ms,
         )
         await self._media_senders[None].start(frame)
 
@@ -238,6 +254,7 @@ class BaseOutputTransport(FrameProcessor):
                 sample_rate=self.sample_rate,
                 audio_chunk_size=self.audio_chunk_size,
                 params=self._params,
+                interruption_fade_ms=self._interruption_fade_ms,
             )
             await self._media_senders[destination].start(frame)
 
@@ -450,6 +467,7 @@ class BaseOutputTransport(FrameProcessor):
             sample_rate: int,
             audio_chunk_size: int,
             params: TransportParams,
+            interruption_fade_ms: int = 0,
         ):
             """Initialize the media sender.
 
@@ -459,7 +477,10 @@ class BaseOutputTransport(FrameProcessor):
                 sample_rate: The audio sample rate in Hz.
                 audio_chunk_size: The size of audio chunks in bytes.
                 params: Transport configuration parameters.
+                interruption_fade_ms: How long queued audio fades out on an
+                    interruption. 0 stops it at once.
             """
+            self.interruption_fade_ms = interruption_fade_ms
             self._transport = transport
             self._destination = destination
             self._sample_rate = sample_rate
@@ -631,9 +652,14 @@ class BaseOutputTransport(FrameProcessor):
             # mixer-only output during the restart, causing an audible gap in
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
+            tail = self._take_fade_tail() if self._bot_speaking else []
             self._audio_queue.reset()
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+            # The faded tail plays through the normal path after what is kept,
+            # and a later interruption doesn't drop it.
+            for chunk in tail:
+                self._audio_queue.put_nowait(chunk)
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -652,6 +678,61 @@ class BaseOutputTransport(FrameProcessor):
                 await self._bot_stopped_speaking(
                     interrupted=True, interruption_id=frame.interruption_id
                 )
+
+        def _take_fade_tail(self) -> list[OutputAudioRawFrame]:
+            """Cut the head of the interruptible queued audio into a faded-out tail.
+
+            The ramp is linear from 1.0 to 0.0 over the whole tail, on the raw
+            audio: the volume applies later, on the normal playback path.
+
+            Returns:
+                Uninterruptible audio frames holding the tail, empty if fading is off
+                or no audio is queued.
+            """
+            channels = self._params.audio_out_channels
+            frame_bytes = 2 * channels
+            wanted = self._sample_rate * self.interruption_fade_ms // 1000 * frame_bytes
+            if wanted <= 0:
+                return []
+
+            queued = [
+                item
+                for item in self._audio_queue._queue  # pyright: ignore[reportAttributeAccessIssue]
+                if isinstance(item, OutputAudioRawFrame) and item.interruptible
+            ]
+            sources = [(frame.audio, type(frame)) for frame in queued]
+            sources += [
+                (bytes(audio), self._audio_buffer_cls)
+                for audio, uninterruptible in self._audio_runs
+                if not uninterruptible
+            ]
+
+            audio = bytearray()
+            for data, _ in sources:
+                audio.extend(data[: wanted - len(audio)])
+                if len(audio) >= wanted:
+                    break
+            audio = audio[: len(audio) // frame_bytes * frame_bytes]
+            if not audio:
+                return []
+
+            samples = np.frombuffer(bytes(audio), dtype=np.int16).astype(np.float32)
+            samples = samples.reshape(-1, channels)
+            ramp = np.linspace(1.0, 0.0, len(samples), dtype=np.float32)
+            faded = np.clip(samples * ramp[:, None], -32768, 32767).astype(np.int16).tobytes()
+
+            cls = type(queued[0]) if queued else self._audio_buffer_cls
+            tail = []
+            for start in range(0, len(faded), self._audio_chunk_size):
+                chunk = cls(
+                    faded[start : start + self._audio_chunk_size],
+                    sample_rate=self._sample_rate,
+                    num_channels=channels,
+                )
+                chunk.transport_destination = self._destination
+                chunk.interruptible = False
+                tail.append(chunk)
+            return tail
 
         async def handle_audio_frame(self, frame: OutputAudioRawFrame):
             """Handle incoming audio frames by buffering and chunking.
