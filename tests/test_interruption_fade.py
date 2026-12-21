@@ -72,13 +72,16 @@ class TestInterruptionFade(unittest.IsolatedAsyncioTestCase):
         async def held(frame):
             # The first chunk goes out, which starts the bot speaking; the
             # second holds the write so the rest stays queued.
+            # write_frame also gets non-audio frames; count bot audio only.
             nonlocal writes
+            if not isinstance(frame, TTSAudioRawFrame):
+                return True
             writes += 1
             if writes > 1:
                 await release.wait()
             return True
 
-        transport.write_audio_frame = AsyncMock(side_effect=held)
+        transport.write_frame = AsyncMock(side_effect=held)
         for _ in range(2):
             await transport.process_frame(
                 self._audio(transport, transport.audio_chunk_size // 2), FrameDirection.DOWNSTREAM
@@ -94,7 +97,7 @@ class TestInterruptionFade(unittest.IsolatedAsyncioTestCase):
         # The mixer path also writes mixer-only chunks, which are not bot audio.
         calls = [
             c
-            for c in transport.write_audio_frame.call_args_list
+            for c in transport.write_frame.call_args_list
             if isinstance(c.args[0], TTSAudioRawFrame)
         ][2:]
         if not calls:
@@ -166,7 +169,7 @@ class TestInterruptionFade(unittest.IsolatedAsyncioTestCase):
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
             await asyncio.sleep(0.2)
 
-            transport.write_audio_frame.assert_not_called()
+            transport.write_frame.assert_not_called()
         finally:
             await transport.cancel(CancelFrame())
 
@@ -223,13 +226,16 @@ class TestFadeBotStopped(unittest.IsolatedAsyncioTestCase):
         writes = 0
 
         async def held(frame):
+            # write_frame also gets non-audio frames; count bot audio only.
             nonlocal writes
+            if not isinstance(frame, TTSAudioRawFrame):
+                return True
             writes += 1
             if writes > 1:
                 await release.wait()
             return True
 
-        transport.write_audio_frame = AsyncMock(side_effect=held)
+        transport.write_frame = AsyncMock(side_effect=held)
         for _ in range(2):
             await transport.process_frame(
                 self._audio(transport, transport.audio_chunk_size // 2), FrameDirection.DOWNSTREAM

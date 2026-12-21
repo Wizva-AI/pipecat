@@ -102,7 +102,6 @@ try:
         FunctionResponseScheduling,
         GenerationConfig,
         GroundingMetadata,
-        HistoryConfig,
         HttpOptions,
         LiveConnectConfig,
         LiveServerContent,
@@ -120,6 +119,7 @@ try:
         SpeechConfig,
         StartSensitivity,
         ThinkingConfig,
+        ThinkingLevel,
         TurnCoverage,
         VoiceConfig,
     )
@@ -352,13 +352,14 @@ class InputParams(BaseModel):
             set, the service applies the lowest level the model accepts.
         enable_affective_dialog: Enable affective dialog, which allows Gemini
             to adapt to expression and tone. Defaults to None.
-            Only the 2.5 Flash Live models act on it; the 3.8 Live models
-            dropped the feature and ignore the field.
+            Only the 2.5 Flash Live models support it; the 3.8 Live, Gemini
+            4 Live and Gemini Live 1 models reject a setup that enables it.
         proactivity: Proactivity settings, which allows Gemini to proactively
             decide how to behave, such as whether to avoid responding to
             content that is not relevant. Defaults to None.
-            The 3.8 Live models have proactive audio on at all times and
-            reject a setup that sets ``proactive_audio`` to False.
+            The 3.8 Live, Gemini 4 Live and Gemini Live 1 models have
+            proactive audio on at all times and reject a setup that sets
+            ``proactive_audio`` to False.
         extra: Additional parameters. Defaults to empty dict.
     """
 
@@ -400,11 +401,11 @@ class GeminiLiveLLMSettings(LLMSettings):
             ``thinking_level``; when none is set, the service applies the
             lowest level the model accepts.
         enable_affective_dialog: Whether to enable affective dialog. Only the
-            2.5 Flash Live models act on it; the 3.8 Live models dropped the
-            feature and ignore the field.
-        proactivity: Proactivity configuration. The 3.8 Live models have
-            proactive audio on at all times and reject a setup that sets
-            ``proactive_audio`` to False.
+            2.5 Flash Live models support it; the 3.8 Live, Gemini 4 Live and
+            Gemini Live 1 models reject a setup that enables it.
+        proactivity: Proactivity configuration. The 3.8 Live, Gemini 4 Live
+            and Gemini Live 1 models have proactive audio on at all times and
+            reject a setup that sets ``proactive_audio`` to False.
     """
 
     voice: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -471,26 +472,38 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     # Lowest thinking_level the Live thinking models accept (they reject
     # MINIMAL), applied when no level is configured. Lowest keeps reply
     # latency down, matching the thinking defaults of GoogleLLMService.
-    _DEFAULT_THINKING_LEVEL = "LOW"
+    _DEFAULT_THINKING_LEVEL = ThinkingLevel.LOW
 
     @property
-    def _is_gemini_3(self) -> bool:
-        """Check if the current model is a Gemini 3.x model."""
+    def _uses_gemini_3_protocol(self) -> bool:
+        """Whether the current model speaks the Gemini 3.x-and-newer Live protocol.
+
+        Gemini 3.0 changed how a seeded context is turned into a reply, and
+        every later model kept that behavior. Only Gemini 2.x models use the
+        older protocol, so a model id without a Gemini version, such as Gemini
+        Live 1's, is taken to be current.
+        """
         version = self._gemini_version
-        return version is not None and version[0] == 3
+        return version is None or version[0] >= 3
+
+    # A Gemini version right after "gemini-" at the start of the id or after a
+    # "/" (gemini-4-live, models/gemini-3.8-live, gemini-2.0-flash-live-001), or
+    # dotted after "gemini-live-", as Vertex AI names its 2.5 Live models
+    # (gemini-live-2.5-flash-native-audio). Gemini Live 1 and its successors
+    # (gemini-live-1) are numbered apart from Gemini versions and carry none.
+    _VERSION_PATTERN = re.compile(r"(?:^|/)gemini-(?:(\d+)(?:\.(\d+))?|live-(\d+)\.(\d+))(?=-|$)")
 
     @property
     def _gemini_version(self) -> tuple[int, int] | None:
-        """Major/minor version parsed from the model id, or None if absent.
-
-        Handles ids that carry the version with or without a minor part
-        (``gemini-3.8-live``, ``gemini-2.0-flash-live-001``).
-        """
+        """Major/minor Gemini version parsed from the model id, or None if it carries none."""
         model = assert_given(self._settings.model) or ""
-        match = re.search(r"gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?", model)
+        match = self._VERSION_PATTERN.search(model)
         if not match:
             return None
-        return (int(match.group(1)), int(match.group(2) or 0))
+        major, minor, live_major, live_minor = match.groups()
+        if major is not None:
+            return (int(major), int(minor or 0))
+        return (int(live_major), int(live_minor))
 
     @property
     def _expects_interaction_status(self) -> bool:
@@ -548,7 +561,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 update={"thinking_level": self._DEFAULT_THINKING_LEVEL}
             )
             logger.debug(
-                f"{self}: defaulting thinking_level to {self._DEFAULT_THINKING_LEVEL} "
+                f"{self}: defaulting thinking_level to {self._DEFAULT_THINKING_LEVEL.value} "
                 f"({self._settings.model} requires one)"
             )
         return thinking
@@ -689,7 +702,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="models/gemini-3.8-live",
+            model="models/gemini-live-1",
             system_instruction=system_instruction,
             voice="Charon",
             frequency_penalty=None,
@@ -1039,6 +1052,17 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             except Exception as e:
                 await self._handle_send_error(e)
 
+    def _consume_initial_turn_complete(self) -> bool:
+        """Clear the Gemini 2.5 initial turn-complete workaround and report if it was pending.
+
+        Any input that completes the turn (text, or ``turn_complete=True``
+        content) satisfies the workaround; a later explicit turn-complete
+        would race with realtime audio.
+        """
+        pending = self._needs_initial_turn_complete_message
+        self._needs_initial_turn_complete_message = False
+        return pending
+
     async def _handle_user_stopped_speaking(self, frame):
         self._user_is_speaking = False
         self._user_audio_preroll_buffer = bytearray()
@@ -1052,8 +1076,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 await self._session.send_realtime_input(activity_end=ActivityEnd())
             except Exception as e:
                 await self._handle_send_error(e)
-        if self._needs_initial_turn_complete_message:
-            self._needs_initial_turn_complete_message = False
+        if self._consume_initial_turn_complete():
             # NOTE: without this, the model ignores the context it's been
             # seeded with before the user started speaking
             await self._session.send_client_content(turn_complete=True)
@@ -1211,9 +1234,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         logger.debug(f"{self}: completing the turn for appended content")
         try:
             await self._session.send_client_content(turn_complete=True)
-            # Gemini 3.x wants turn_complete=True, but also won't run inference
-            # without a realtime input.
-            if self._is_gemini_3:
+            # Gemini 3.x and newer want turn_complete=True, but also won't
+            # run inference without a realtime input.
+            if self._uses_gemini_3_protocol:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -1451,14 +1474,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             self._end_frame_deferral_timeout_task.cancel()
         self._end_frame_deferral_timeout_task = None
 
-    def _get_history_config(self) -> HistoryConfig | None:
-        """Return the history config for the Live API connection.
-
-        Subclasses can override this to disable history config (e.g. Vertex AI
-        does not support it).
-        """
-        return HistoryConfig(initial_history_in_client_content=True)
-
     async def _connect(self, session_resumption_handle: str | None = None):
         """Establish client connection to Gemini Live API."""
         if self._session:
@@ -1504,11 +1519,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 output_audio_transcription=AudioTranscriptionConfig(),
                 session_resumption=SessionResumptionConfig(handle=session_resumption_handle),
             )
-
-            # Add history config, if supported (not supported by Vertex)
-            history_config = self._get_history_config()
-            if history_config:
-                config.history_config = history_config
 
             # Add context window compression to configuration, if enabled.
             # The setting may arrive as a ContextWindowCompressionParams (via the
@@ -2035,6 +2045,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         try:
             await self._session.send_realtime_input(text=text)
+            self._consume_initial_turn_complete()
         except Exception as e:
             await self._handle_send_error(e)
 
@@ -2072,17 +2083,16 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         Initial connection, ``_inference_on_context_initialization=True``:
             Seed with ``turn_complete=True`` so the model generates a first
-            response to the trailing user turn. On Gemini 3.x we also send a
-            realtime-input nudge (the model won't actually run inference
-            without one).
+            response to the trailing user turn. Gemini 3.x and newer also require
+            a realtime input to start inference.
 
         Initial connection, ``_inference_on_context_initialization=False``:
             Seed with ``turn_complete=False`` (no response yet). On Gemini 2.5
             we set ``_needs_initial_turn_complete_message`` so the next
             ``user_stopped_speaking`` sends an explicit ``turn_complete=True``;
             otherwise 2.5 ignores the seeded history when the user's first
-            input is audio. Gemini 3.x merges seeded history and audio
-            cleanly and needs no workaround.
+            input is audio. Gemini 3.x and newer merge seeded history
+            with audio on the first user turn.
 
             Note: on Gemini 2.5 the first user utterance after this kind of
             seed still produces one "naive" response (context-ignoring) that
@@ -2092,7 +2102,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             It's tolerable at the start of a conversation because the first
             utterance is usually a greeting.
 
-        Reconnect, Gemini 3.x:
+        Reconnect, Gemini 3.x and newer:
             Seed with ``turn_complete=False`` — no workaround needed, the
             next user utterance gets a single history-aware response.
 
@@ -2113,8 +2123,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             Gemini 2.5's ``send_client_content`` requires the seed's final
             turn to be a user turn. When it isn't (e.g. on reconnect where
             the bot had finished speaking before the disconnect), we append
-            a blank user turn to satisfy the server. Gemini 3.x has no such
-            requirement.
+            a blank user turn to satisfy the server. Gemini 3.x and newer accept a seed
+            ending with either role.
 
         Args:
             for_reconnect: When True, we're re-seeding after a reconnect.
@@ -2129,17 +2139,22 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         assert self._context is not None
 
         adapter = self.get_llm_adapter()
-        messages = cast(
-            "list[Content | ContentDict]",
-            (await adapter.get_llm_invocation_params(self._context)).get("messages", []),
-        )
+        params = await adapter.get_llm_invocation_params(self._context)
+        messages = cast("list[Content | ContentDict]", params.get("messages", []))
+        # A system-only Dograh greeting needs a nudge, but an entirely empty
+        # Live context should just open the microphone and await the caller.
+        if self._uses_gemini_3_protocol and not (
+            messages or params.get("system_instruction") or self._base_system_instruction
+        ):
+            self._ready_for_realtime_input = True
+            return
 
         # On reconnect, Gemini 2.5 needs us to force an inference so the user
         # doesn't momentarily experience a "forgotten" assistant (see
-        # docstring). Gemini 3.x doesn't have that limitation. In the
+        # docstring). Gemini 3.x and newer don't have that limitation. In the
         # non-reconnect case we honor the configured setting.
         if for_reconnect:
-            trigger_inference = not self._is_gemini_3
+            trigger_inference = not self._uses_gemini_3_protocol
         else:
             trigger_inference = self._inference_on_context_initialization
 
@@ -2149,7 +2164,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # With no history, send a blank user turn so the session has a valid
         # seed to commit.
         seed_messages: list[Content | ContentDict] = messages
-        if not self._is_gemini_3:
+        if not self._uses_gemini_3_protocol:
             if messages:
                 last_role = getattr(messages[-1], "role", None)
                 if last_role != "user":
@@ -2165,12 +2180,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                     turns=seed_messages,
                     turn_complete=trigger_inference,
                 )
-            # Gemini 3.x wants turn_complete=True, but also won't run inference
+            # Gemini 3.x and newer want turn_complete=True, but won't run inference
             # without a realtime input. The " " nudge is also the only way to
             # trigger an initial response when the context has just a system
             # instruction and no message history (e.g. an LLM-driven greeting
             # off a node prompt) — without it, the session would sit silent.
-            if self._is_gemini_3 and trigger_inference:
+            if self._uses_gemini_3_protocol and trigger_inference:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -2178,7 +2193,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # Gemini 2.5-only workaround: when we've seeded without triggering
         # inference, flag that the next user_stopped_speaking should send
         # turn_complete=True so 2.5 picks up the seeded history.
-        if not trigger_inference and not self._is_gemini_3 and seed_messages:
+        if not trigger_inference and not self._uses_gemini_3_protocol and seed_messages:
             self._needs_initial_turn_complete_message = True
 
         self._ready_for_realtime_input = True
